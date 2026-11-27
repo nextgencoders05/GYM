@@ -1,5 +1,8 @@
+import { goalOf, allowed, calories, fitsWindow, hhmm, minutes, timeLabel, scheduledSlot, localParts, defaultZone, shiftDate } from './planning.js';
+import { personalViews } from './personal.js';
+import { devices } from './device.js';
 import { exercises, sources } from './exercises.js';
-import { goals, days, day, elapsed, esc, money, fresh, db, user, save, demo, activeChallenge, metric, streak } from './core.js';
+import { days, day as hostDay, elapsed, esc, money, fresh, db, user, save, demo, activeChallenge, metric, streak } from './core.js';
 const $ = s => document.querySelector(s),
   app = $('#app'),
   modal = $('#modal');
@@ -34,7 +37,7 @@ const labels = {
   admin: 'Demo admin'
 };
 const icon = k => '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[k] + '"/></svg>';
-const brand = '<a class="brand" href="#home"><i></i>Formline</a>',
+const brand = '<a class="brand" href="#home"><i></i>Arise</a>',
   link = (k, v = labels[k], cl = 'btn') => '<a class="' + cl + '" href="#' + k + '">' + v + '</a>',
   btn = (label, act, cl = '') => '<button type="button" class="' + cl + '" data-act="' + esc(act) + '">' + label + '</button>',
   card = (h, body) => '<section class="card"><h2>' + h + '</h2>' + body + '</section>',
@@ -82,17 +85,50 @@ const library = () => exercises.map((e, i) => ({
     i
   })),
   gymList = () => library().filter(e => !['No equipment', 'Wall', 'Chair', 'None', 'Bodyweight'].includes(e.machine)).slice(0, 12);
+const day = (n = 0) => U()?.zone ? shiftDate(localParts(Date.now(), U().zone).date, n) : hostDay(n);
+const personal = personalViews({
+  field,
+  sel,
+  line,
+  btn,
+  card,
+  library
+});
+const device = devices({
+  timingFields:personal.timingFields,
+  U,
+  db,
+  save,
+  render,
+  notify,
+  show,
+  close,
+  form,
+  field,
+  sel,
+  btn,
+  card,
+  line
+});
+function available(p, e) {
+  return allowed(p, e) && (e.i >= 12 || p.place === 'Gym' && (!p.available?.length || p.available.includes(String(e.i))));
+}
+const safeOptions = p => library().filter(e => available(p, e));
 function lowImpact(p) {
-  return p.level === 'Beginner' || Boolean(p.limitations.trim()) || p.experience === 'New to training' || p.gentle;
+  return p.level === 'Beginner' || Boolean(p.limitations.trim() && p.injuryState !== 'Recovered') || p.experience === 'New to training' || p.gentle;
 }
 function focus(p, date = day()) {
   if (!scheduled(p, date)) return 'Recovery day';
-  if (lowImpact(p)) return 'Movement foundations';
-  if (p.goal === 'Endurance improvement') return 'Endurance training';
+  if (lowImpact(p) && !goalOf(p).includes('Lean') && !goalOf(p).includes('powerlifting') && !goalOf(p).includes('bodybuilding')) return 'Movement foundations';
+  if (goalOf(p).includes('bodybuilding')) return ['Upper-body volume', 'Lower-body volume', 'Full-body volume'][Math.max(0, p.days.indexOf(days[new Date(date + 'T12:00Z').getUTCDay()])) % 3];
+  if (goalOf(p).includes('powerlifting')) return 'Strength practice';
+  if (goalOf(p).includes('Lean') || goalOf(p) === 'Fat loss') return 'Strength and activity';
+  if (goalOf(p) === 'Endurance') return 'Endurance training';
   const split = ['Upper body', 'Lower body', 'Full body'];
-  return split[p.days.indexOf(days[new Date(date + 'T12:00:00').getDay()]) % 3];
+  return split[Math.max(0, p.days.indexOf(days[new Date(date + 'T12:00:00').getDay()])) % 3];
 }
 function scheduled(p, date) {
+  if (p.windows) return Boolean(scheduledSlot(p, date));
   return p.days.includes(days[new Date(date + 'T12:00:00').getDay()]);
 }
 function routine(p, date = day()) {
@@ -100,6 +136,11 @@ function routine(p, date = day()) {
     label = focus(p, date);
   const atHome = p.place === 'Home';
   const pools = {
+    'Upper-body volume': atHome ? [13, 15, 16] : [2, 1, 6, 10],
+    'Lower-body volume': atHome ? [14, 15, 12] : [0, 9, 11, 8],
+    'Full-body volume': atHome ? [13, 14, 12] : [10, 0, 2, 6],
+    'Strength practice': atHome ? [13, 14, 16] : [2, 8, 10, 0],
+    'Strength and activity': atHome ? [12, 13, 14, 15] : [5, 2, 10, 11],
     'Recovery day': [16, 12],
     'Movement foundations': [12, 13, 14, 16, 15],
     'Endurance training': atHome ? [12, 15, 16] : [5, 11, 12],
@@ -107,14 +148,21 @@ function routine(p, date = day()) {
     'Lower body': atHome ? [14, 12, 15] : [0, 9, 11, 8],
     'Full body': atHome ? [12, 14, 13, 15] : [10, 0, 2, 11]
   };
-  let ids = pools[label].filter(i => i >= 12 || !p.available?.length || p.available.includes(String(i)));
-  if (!ids.length) ids = [12, 13, 14];
+  let pool = pools[label];
+  if (lowImpact(p) && label.endsWith('volume')) pool = label.startsWith('Upper') ? [13, 15, 16] : label.startsWith('Lower') ? [14, 12, 16] : [13, 14, 12];else if (lowImpact(p) && label !== 'Recovery day') pool = label === 'Strength and activity' ? [12, 13, 15, 16] : [13, 14, 12, 16];
+  if (label === 'Strength practice' && p.lifts && !lowImpact(p)) {
+    const terms = p.lifts.toLowerCase().split(/[,;]/).map(x => x.trim()).filter(Boolean);
+    const selected = library().filter(e => terms.some(t => e.name.toLowerCase().includes(t))).map(e => e.i);
+    pool = [...new Set([...selected, ...pool])];
+  }
+  let ids = pool.filter(i => available(p, library()[i]));
+  if (!ids.length) ids = [12, 13, 14, 15, 16].filter(i => available(p, library()[i]));
   const n = Math.min(ids.length, p.minutes < 25 ? 2 : p.minutes < 40 ? 3 : 4);
   const count = Object.values(p.logs).filter(l => l.completed).length;
   const sets = label === 'Recovery day' || lowImpact(p) ? 1 : p.level === 'Advanced' ? 3 : 2;
   return [...Array.from({
     length: n
-  }, (_, j) => ids[(dayIndex + j) % ids.length]), ...(p.extras[date] || [])].map(i => {
+  }, (_, j) => ids[((label === 'Strength practice' ? 0 : dayIndex) + j) % ids.length]), ...(p.extras[date] || [])].filter(i => allowed(p, library()[i])).map(i => {
     const e = library()[i];
     return {
       ...e,
@@ -165,7 +213,7 @@ function home(p) {
   const c = activeChallenge(p),
     l = p.logs[day()] || {},
     pct = Math.min(100, Math.round((l.minutes || 0) / p.minutes * 100));
-  return '<div class="hero"><div><div class="kicker">Today’s training</div><h2>' + focus(p).split(' ')[0] + '<br><em>' + focus(p).split(' ').slice(1).join(' ') + '.</em></h2><p>' + p.minutes + ' min &nbsp; / &nbsp; ' + esc(p.level) + ' &nbsp; / &nbsp; ' + esc(p.place) + '</p>' + link('workout', 'View workout', 'btn primary') + '</div></div><div class="stats">' + stat('Current weight', p.weight + ' <small>kg</small>', 'Target ' + p.target + ' kg') + stat('Workout streak', streak(p) + ' <small>days</small>', 'Completed training days') + stat('Today’s activity', Number(l.minutes || 0) + ' <small>min</small>', p.minutes + ' minute goal') + stat('Challenge', c ? Math.max(0, c.duration - elapsed(c.start, day())) + 'd' : 'Ready', 'days remaining' + (c ? ' · ' + money(c.price) : ' after enrollment')) + '</div><div class="split">' + card('Training activity', activity(p)) + card('Daily progress', '<div class="row"><div class="ring" style="--pct:' + pct + '%"><b>' + pct + '%</b></div><div>Workout duration<br><small class="muted">' + (l.minutes || 0) + ' of ' + p.minutes + ' minutes</small></div></div><div class="actions">' + btn('Log activity', 'log') + link('challenge', 'View challenge') + '</div>') + '</div>' + transformation(p) + card('Weekly plan', week(p));
+  return '<div class="hero"><div><div class="kicker">Today’s training</div><h2>' + focus(p).split(' ')[0] + '<br><em>' + focus(p).split(' ').slice(1).join(' ') + '.</em></h2><p>' + p.minutes + ' min &nbsp; / &nbsp; ' + esc(p.level) + ' &nbsp; / &nbsp; ' + esc(p.place) + '</p>' + link('workout', 'View workout', 'btn primary') + '</div></div><div class="stats">' + stat('Current weight', p.weight + ' <small>kg</small>', 'Target ' + p.target + ' kg') + stat('Workout streak', streak(p) + ' <small>days</small>', 'Completed training days') + stat('Today’s activity', Number(l.minutes || 0) + ' <small>min</small>', p.minutes + ' minute goal') + stat('Challenge', c ? Math.max(0, c.duration - elapsed(c.start, day())) + 'd' : 'Ready', 'days remaining' + (c ? ' · ' + money(c.price) : ' after enrollment')) + '</div><div class="split">' + card('Training activity', activity(p)) + card('Daily progress', '<div class="row"><div class="ring" style="--pct:' + pct + '%"><b>' + pct + '%</b></div><div>Workout duration<br><small class="muted">' + (l.minutes || 0) + ' of ' + p.minutes + ' minutes</small></div></div><div class="actions">' + btn('Log activity', 'log') + link('challenge', 'View challenge') + '</div>') + '</div>' + transformation(p) + card('Weekly plan', week(p)) + personal.schedule(p) + personal.energy(p) + personal.food(p);
 }
 function week(p) {
   return Array.from({
@@ -173,7 +221,7 @@ function week(p) {
   }, (_, i) => {
     const d = day(i),
       wk = days[new Date(d + 'T12:00:00').getDay()];
-    return line(i === 0 ? 'Today · ' + wk : wk, esc(focus(p, d)));
+    return line(i === 0 ? 'Today · ' + wk : wk, esc(focus(p, d)) + (scheduledSlot(p, d) ? ' · ' + timeLabel(scheduledSlot(p, d).start) : ''));
   }).join('');
 }
 function landing() {
@@ -184,7 +232,7 @@ function auth(register) {
   show(register ? 'Create a demo profile' : 'Demo sign-in', '<p>Use a fictional identifier. This prototype keeps profiles on this browser.</p><div class="actions">' + ['Google', 'Phone OTP', 'Email'].map(x => btn(x, 'method:' + x)).join('') + '</div>');
 }
 function method(m) {
-  show(m + ' · Demo Mode', form('auth', field(m === 'Phone OTP' ? 'Demo phone number' : 'Demo email', 'identifier', '', m === 'Phone OTP' ? 'tel' : 'email') + (m === 'Phone OTP' ? field('Simulated OTP · use 246810', 'proof', '', 'text', 'required pattern="246810"') : m === 'Email' ? field('Demo password · use formline', 'proof', '', 'password', 'required pattern="formline"') : '') + '<input type="hidden" name="method" value="' + m + '">', authMode === 'register' ? 'Continue registration' : 'Sign in'));
+  show(m + ' · Demo Mode', form('auth', field(m === 'Phone OTP' ? 'Demo phone number' : 'Demo email', 'identifier', '', m === 'Phone OTP' ? 'tel' : 'email') + (m === 'Phone OTP' ? field('Simulated OTP · use 246810', 'proof', '', 'text', 'required pattern="246810"') : m === 'Email' ? field('Demo password · use arise', 'proof', '', 'password', 'required pattern="arise"') : '') + '<input type="hidden" name="method" value="' + m + '">', authMode === 'register' ? 'Continue registration' : 'Sign in'));
 }
 function onboarding() {
   if (!draft) {
@@ -192,16 +240,19 @@ function onboarding() {
     tmpPhotos = [...draft.photos];
   }
   const p = draft;
-  const groups = [['Your starting point', field('Name', 'name', p.name) + field('Age', 'age', p.age, 'number', 'min="1" max="120" required') + field('Height (cm)', 'height', p.height, 'number', 'min="30" max="260" required') + field('Current weight (kg)', 'weight', p.weight, 'number', 'min="1" step=".1" required') + field('Target weight (kg)', 'target', p.target, 'number', 'min="1" step=".1" required') + sel('Fitness goal', 'goal', goals, p.goal)], ['Training preferences', sel('Current level', 'level', ['Beginner', 'Intermediate', 'Advanced'], p.level) + sel('Gym experience', 'experience', ['New to training', 'Some experience', 'Regular gym training'], p.experience) + sel('Daily activity', 'activity', ['Mostly seated', 'Moderately active', 'Very active'], p.activity) + sel('Workout location', 'place', ['Home', 'Gym'], p.place) + field('Session duration (minutes)', 'minutes', p.minutes, 'number', 'min="5" max="180" required') + field('Injuries or limitations (optional)', 'limitations', p.limitations, 'text', 'maxlength="160"')], ['Optional physique capture', ''], ['Your starting profile', '']];
-  let body = phase < 2 ? '<div class="fields">' + groups[phase][1] + '</div>' : '';
-  if (phase === 1) body += '<fieldset><legend>Available workout days</legend><div class="row">' + days.map(x => '<label class="check"><input type="checkbox" name="days" value="' + x + '" ' + (p.days.includes(x) ? 'checked' : '') + '>' + x.slice(0, 3) + '</label>').join('') + '</div></fieldset>';
-  if (phase === 1) body += '<fieldset><legend>Available gym equipment</legend><p>Leave empty to use the full demo gym library.</p><div class="fields">' + gymList().map(e => '<label class="check"><input type="checkbox" name="available" value="' + e.i + '" ' + (p.available?.includes(String(e.i)) ? 'checked' : '') + '>' + esc(e.machine) + '</label>').join('') + '</div></fieldset><label class="check"><input type="checkbox" name="gentle" ' + (p.gentle ? 'checked' : '') + '>Prefer a low-impact plan</label>';
-  if (phase === 2) body = photoUI(true);
-  if (phase === 3) body = report(p) + check('I confirm my starting information and training plan.', 'confirm');
-  return '<div class="card"><div class="kicker">Assessment · Step ' + (phase + 1) + ' of 4</div>' + bar((phase + 1) * 25) + '<h2>' + groups[phase][0] + '</h2>' + form('onboard', body, phase === 3 ? 'Confirm and choose a challenge' : phase === 2 ? 'Review assessment' : 'Continue') + (phase ? btn('Previous step', 'prev', 'quiet') : '') + '</div>';
+  const titles = ['What do you want to achieve?', 'Training preferences', 'Health and food preferences', 'Choose your workout times', 'Optional physique capture', 'Review your starting profile'];
+  let body = '';
+  if (phase === 0) body = personal.goal(p) + field('Name', 'name', p.name) + field('Age', 'age', p.age, 'number', 'min="1" max="120" required') + field('Height (cm)', 'height', p.height, 'number', 'min="30" max="260" required') + field('Current weight (kg)', 'weight', p.weight, 'number', 'min="1" step=".1" required') + field('Target weight (kg)', 'target', p.target, 'number', 'min="1" step=".1" required') + personal.baseline(p);
+  if (phase === 1) body = sel('Current level', 'level', ['Beginner', 'Intermediate', 'Advanced'], p.level) + sel('Gym experience', 'experience', ['New to training', 'Some experience', 'Regular gym training'], p.experience) + sel('Ordinary daily movement at work or college', 'activity', ['Mostly seated', 'Moderately active', 'Very active'], p.activity) + sel('Workout location', 'place', ['Home', 'Gym'], p.place) + field('Session duration (minutes)', 'minutes', p.minutes, 'number', 'min="5" max="180" required') + field('Injuries or limitations (optional)', 'limitations', p.limitations, 'text', 'maxlength="160"') + field('Days you can commit each week', 'commit', p.commit || p.days.length, 'number', 'min="1" max="7" required');
+  if (phase === 1) body += '<fieldset><legend>Choose your training days</legend>' + personal.checks('days', days.map(d => [d, d]), p.days) + '</fieldset><fieldset><legend>Available gym equipment</legend>' + personal.checks('available', gymList().map(e => [String(e.i), e.machine]), p.available) + '</fieldset><label class="check"><input type="checkbox" name="gentle" ' + (p.gentle ? 'checked' : '') + '>Prefer low-impact exercise</label>';
+  if (phase === 2) body = personal.health(p) + personal.foodFields(p);
+  if (phase === 3) body = personal.windows(p);
+  if (phase === 4) body = photoUI(true);
+  if (phase === 5) body = report(p) + personal.energy(p) + personal.food(p) + check('I confirm my profile and training preferences.', 'confirm');
+  return card(titles[phase], '<div class="kicker">Assessment · Step ' + (phase + 1) + ' of 6</div>' + bar((phase + 1) / 6 * 100) + form('onboard', '<div class="fields">' + body + '</div>', phase === 5 ? 'Confirm fitness profile' : 'Continue') + (phase === 2 ? device.reports() : '') + (phase ? btn('Previous step', 'prev', 'quiet') : ''));
 }
 function report(p) {
-  return line('Weight · target', esc(p.weight) + ' kg / ' + esc(p.target) + ' kg') + line('Level', esc(p.level)) + line('Focus', esc(p.goal)) + line('Starting intensity', p.level === 'Beginner' || p.limitations ? 'Easy, self-paced' : 'Comfortable, controlled effort') + line('Program', p.days.length + ' days/week · ' + esc(p.minutes) + ' min') + '<p>Recommendations use your reported experience and preferences. Photos are optional visual records.</p>' + week(p);
+  return personal.profileSummary(p) + personal.why(p) + line('Weight · target', esc(p.weight) + ' kg / ' + esc(p.target) + ' kg') + line('Level', esc(p.level)) + line('Focus', esc(p.goal)) + line('Movement restrictions', esc([p.injuryState, p.area, p.limitations, p.discomfort, p.exerciseAdvice].filter(Boolean).join(' · ') || 'None recorded')) + line('Starting intensity', p.level === 'Beginner' || p.limitations ? 'Easy, self-paced' : 'Comfortable, controlled effort') + line('Program', p.days.length + ' days/week · ' + esc(p.minutes) + ' min') + '<p>Recommendations use your reported experience and preferences. Photos are optional visual records.</p>' + week(p);
 }
 function photoUI(onboard = false) {
   const list = onboard ? tmpPhotos : U().photos;
@@ -210,7 +261,7 @@ function photoUI(onboard = false) {
 const pictures = ['legpress', 'pulldown', 'chestpress', 'curl', 'squat', 'walk', 'curl', 'curl', 'squat', 'extension', 'row', 'bike', 'walk', 'press', 'squat', null, 'mobility'];
 function guide(i) {
   const e = U() && routine(U()).find(x => x.i === i) || library()[i];
-  return (pictures[i] ? '<img style="width:100%;max-height:195px" src="./assets/move-' + pictures[i] + '.svg" alt="Two positions for ' + esc(e.name) + '">' : '') + '<div class="row"><span class="chip">' + esc(e.muscle) + '</span><span class="chip">' + esc(e.difficulty) + '</span></div>' + line('Prescription', e.sets + ' × ' + esc(e.reps) + ' · ' + e.rest + 's rest') + line('Estimated duration', e.minutes + ' min') + '<p><b>Setup</b> · ' + esc(e.setup) + '</p><p><b>Position</b> · ' + esc(e.posture) + '</p><ol>' + e.steps.map(x => '<li>' + esc(x) + '</li>').join('') + '</ol><p><b>Resistance</b> · ' + esc(e.resistance) + '</p><p><b>Common mistake</b> · ' + esc(e.mistake) + '</p><p><b>Safety</b> · ' + esc(e.safety) + '</p><p><b>Alternative</b> · ' + esc(e.alternative) + '</p><a href="' + e.source + '" target="_blank" rel="noopener">Technique reference</a>';
+  return (pictures[i] ? '<img style="width:100%;max-height:195px" src="./assets/move-' + pictures[i] + '.svg" alt="Two positions for ' + esc(e.name) + '">' : '') + '<div class="row"><span class="chip">' + esc(e.muscle) + '</span><span class="chip">' + esc(e.difficulty) + '</span></div>' + line('Prescription', e.sets + ' × ' + esc(e.reps) + ' · ' + e.rest + 's rest') + line('Estimated duration', e.minutes + ' min') + '<p><b>Setup</b> · ' + esc(e.setup) + '</p><p><b>Position</b> · ' + esc(e.posture) + '</p><ol>' + e.steps.map(x => '<li>' + esc(x) + '</li>').join('') + '</ol><p><b>Resistance</b> · ' + esc(e.resistance) + '</p><p><b>Common mistake</b> · ' + esc(e.mistake) + '</p><p><b>Safety</b> · ' + esc(e.safety) + '</p><p><b>Alternative</b> · ' + esc(safeOptions(U()).find(x => x.name === e.alternative)?.name || 'Skip this movement') + '</p><a href="' + e.source + '" target="_blank" rel="noopener">Technique reference</a>';
 }
 function secs(s) {
   return Math.max(0, Math.floor(s.ms / 1000 + (s.since ? (Date.now() - s.since) / 1000 : 0)));
@@ -223,17 +274,21 @@ function workout(p) {
     r = routine(p),
     l = p.logs[day()] || {},
     body = '';
+  if (s && !s.done) {
+    if (!allowed(p, library()[s.list[s.at]])) s.current = 0;
+    s.list = s.list.slice(0, s.at).concat(s.list.slice(s.at).filter(i => allowed(p, library()[i])));
+  }
   if (!s || s.done) {
-    body = '<p>' + esc(focus(p)) + ' · ' + p.minutes + ' min</p>' + r.map(e => line(esc(e.name), btn('Guide', 'guide:' + e.i))).join('') + (s?.done ? '<div class="card celebrate"><h3>Workout complete</h3>' + s.sets + ' sets · ' + timer(secs(s)) + ' elapsed</div>' : btn('Start workout', 'start', 'primary'));
+    body = '<p>' + esc(focus(p)) + ' · ' + p.minutes + ' min</p>' + r.map(e => line(esc(e.name), btn('Guide', 'guide:' + e.i))).join('') + (s?.done ? '<div class="card celebrate"><h3>Workout complete</h3>' + s.sets + ' sets · ' + timer(secs(s)) + ' elapsed</div>' : r.length ? btn('Start workout', 'start', 'primary') : 'Skip this movement · no suitable exercises match the current restrictions.');
   } else {
     let e = routine(p).find(x => x.i === s.list[s.at]) || library()[s.list[s.at]];
     body = '<div class="kicker">Exercise ' + Math.min(s.at + 1, s.list.length) + ' / ' + s.list.length + '</div><h2>' + esc(e?.name || 'Session summary') + '</h2><div class="value" id="timer">' + timer(secs(s)) + '</div><p id="rest"></p>' + line('Sets logged', s.sets) + (e ? line('Current exercise', s.current + ' / ' + e.sets + ' sets · ' + esc(e.reps)) : '') + '<div class="actions">' + btn(s.since ? 'Pause' : 'Resume', 'pause') + (e ? btn('Log set', 'set', 'primary') + btn('Skip exercise', 'skip') + btn('Replace', 'replace') + btn('Guide', 'guide:' + e.i) : '') + btn('Complete workout', 'finish') + '</div>';
   }
-  return '<div class="split">' + card('Training session', body) + card('Daily targets', goalView(p) + btn('Update daily totals', 'log')) + '</div>' + card('Recovery', l.rest ? 'Rest day recorded.' : btn('Record a recovery day', 'restday'));
+  return personal.why(p) + (goalOf(p).includes('powerlifting') ? card('Lift practice', line('Selected lifts', esc(p.lifts || 'Choose familiar lifts in Profile')) + '<p>Track comfortable working sets in Progress. For lifts outside the guide library, use a qualified coach for technique.</p>') : '') + '<div class="split">' + card('Training session', body) + card('Daily targets', goalView(p) + btn('Update daily totals', 'log')) + '</div>' + card('Recovery', l.rest ? 'Rest day recorded.' : btn('Record a recovery day', 'restday'));
 }
 function scanner(p) {
   let e = scanIdx === null ? null : library()[scanIdx];
-  return '<div class="split">' + card('Scan gym equipment', '<p>Use a machine photo or try the sample scan. Confirm the equipment before using its guide.</p><div class="fields"><label>Camera<input data-machine type="file" accept="image/*" capture="environment"></label><label>Upload equipment photo<input data-machine type="file" accept="image/*"></label></div>' + (scanImage ? '<img src="' + scanImage + '" class="photo" alt="Selected equipment">' : '') + btn('Try sample scan', 'sample', 'primary') + '<hr>' + form('machine', sel('Confirm machine type', 'machine', gymList().map(e => db.equipment[e.i] || e.machine), e ? db.equipment[e.i] || e.machine : ''), 'Show equipment guide')) + card(e ? esc(db.equipment[e.i] || e.machine) : 'Equipment guide', e ? '<p>Identification · manually confirmed in Demo Mode</p><div class="kicker">' + (routine(p).some(x => x.i === e.i) ? 'Matches today’s session' : 'Optional addition to today’s session') + '</div><h3>' + esc(e.name) + '</h3>' + guide(e.i) + btn('Add to today’s workout', 'add:' + e.i, 'primary') : '<p>Your confirmed exercise, setup instructions and training match appear here.</p>') + '</div>';
+  return '<div class="split">' + card('Scan gym equipment', '<p>Use a machine photo or try the sample scan. Confirm the equipment before using its guide.</p><div class="fields"><label>Camera<input data-machine type="file" accept="image/*" capture="environment"></label><label>Upload equipment photo<input data-machine type="file" accept="image/*"></label></div>' + (scanImage ? '<img src="' + scanImage + '" class="photo" alt="Selected equipment">' : '') + btn('Try sample scan', 'sample', 'primary') + '<hr>' + form('machine', sel('Confirm machine type', 'machine', gymList().map(e => db.equipment[e.i] || e.machine), e ? db.equipment[e.i] || e.machine : ''), 'Show equipment guide')) + card(e ? esc(db.equipment[e.i] || e.machine) : 'Equipment guide', e && !allowed(p, e) ? '<p>This exercise conflicts with your recorded restrictions.</p>' + btn('Skip this movement', 'skipscan') : e ? '<p>Identification · manually confirmed in Demo Mode</p><div class="kicker">' + (routine(p).some(x => x.i === e.i) ? 'Matches today’s session' : 'Optional addition to today’s session') + '</div><h3>' + esc(e.name) + '</h3>' + guide(e.i) + btn('Add to today’s workout', 'add:' + e.i, 'primary') : '<p>Your confirmed exercise, setup instructions and training match appear here.</p>') + '</div>';
 }
 function coach(p) {
   return '<div class="card chat"><div class="kicker">Local demo coach</div><h2>Training conversation</h2><p>Ask about your session, equipment, alternatives or progress.</p>' + p.chat.map(x => '<div class="bubble ' + (x.me ? 'mine' : '') + '"><b>' + (x.me ? 'You' : 'Coach') + '</b><br>' + esc(x.text) + '</div>').join('') + '<div class="actions">' + ['What should I do today?', 'Alternative to squats?', 'How is my progress?', 'How do I use this machine?'].map((x, i) => btn(x, 'ask:' + i)).join('') + '</div>' + form('chat', '<label>Your question<input name="q" required maxlength="500"></label>', 'Send') + '</div>';
@@ -242,7 +297,8 @@ function reply(q) {
   let p = U(),
     e = routine(p)[0];
   const names = library().filter(v => q.toLowerCase().includes(v.machine.toLowerCase()) || q.toLowerCase().includes(v.name.toLowerCase()));
-  let a = /pain|injur|dizz/i.test(q) ? 'Pause the session. A qualified clinician can help you choose suitable activity for your symptoms.' : /progress/i.test(q) ? 'You have ' + Object.values(p.logs).filter(x => x.completed).length + ' completed workouts and ' + p.entries.length + ' progress records. Review your dated entries in Progress tracker.' : /alternative|instead/i.test(q) ? 'For a squat alternative, open the Assisted squat guide, or choose seated mobility for a gentler session. Use Replace inside your workout.' : names.length ? names[0].name + ' · ' + names[0].setup + ' ' + names[0].safety : /machine|equipment/i.test(q) ? 'Open Equipment scanner, confirm the machine type and review its adjustment and movement guide.' : /today|workout|beginner|strength/i.test(q) ? 'Your plan focuses on ' + p.goal.toLowerCase() + '. Today is ' + focus(p).toLowerCase() + '. ' + (scheduled(p, day()) ? 'Start with ' + e.name + ' at a comfortable resistance.' : 'Choose rest or comfortable mobility.') : 'I can answer demo questions about today’s workout, equipment, alternatives and your recorded progress.';
+  let a = /pain|injur|dizz/i.test(q) ? 'Pause the session. A qualified clinician can help you choose suitable activity for your symptoms.' : /progress/i.test(q) ? 'You have ' + Object.values(p.logs).filter(x => x.completed).length + ' completed workouts and ' + p.entries.length + ' progress records. Review your dated entries in Progress tracker.' : /alternative|instead/i.test(q) ? 'For a squat alternative, open the Assisted squat guide, or choose seated mobility for a gentler session. Use Replace inside your workout.' : names.length ? names[0].name + ' · ' + names[0].setup + ' ' + names[0].safety : /machine|equipment/i.test(q) ? 'Open Equipment scanner, confirm the machine type and review its adjustment and movement guide.' : /today|workout|beginner|strength/i.test(q) ? 'Your plan focuses on ' + p.goal.toLowerCase() + '. Today is ' + focus(p).toLowerCase() + '. ' + (scheduled(p, day()) ? 'Start with ' + (e ? e.name : 'a rest break') + '.' : 'Choose rest or comfortable mobility.') : 'I can answer demo questions about today’s workout, equipment, alternatives and your recorded progress.';
+  if (names.some(v => !allowed(p, v))) a = 'Skip this movement. It conflicts with your current restrictions.';else if (/alternative|instead/i.test(q)) a = e ? 'Available option: ' + e.name + '. Open its guide to check the movement.' : 'Skip this movement.';
   p.chat.push({
     me: true,
     text: q
@@ -287,10 +343,24 @@ function auditChart(cs) {
     return line(status, n) + bar(n / Math.max(1, cs.length) * 100);
   }).join(''));
 }
+function successSummary(p) {
+  if (p.success === 'Lifting performance') {
+    const rows = p.entries.filter(x => x.liftName && x.load != null);
+    if (rows.length) return rows.slice(-4).map(x => line(esc(x.liftName) + ' · ' + x.date, x.load + ' kg × ' + x.strength + ' reps')).join('');
+  }
+  const k = {
+    'Weight': 'weight',
+    'Waist measurement': 'waist',
+    'Lifting performance': 'strength',
+    'Comfortable activity duration': 'endurance'
+  }[p.success];
+  const records = p.entries.filter(x => x[k] != null);
+  return records.length ? line('First → latest', esc(records[0][k]) + ' → ' + esc(records.at(-1)[k])) : '<p>Record a baseline in your next check-in.</p>';
+}
 function progress(p) {
   const rows = [...p.entries].sort((a, b) => a.date.localeCompare(b.date)),
     imgs = p.photos;
-  return '<div class="split">' + card('Progress records', btn('Record measurements', 'measure', 'primary') + rows.slice().reverse().map(v => line(esc(v.date), v.weight + ' kg · ' + v.strength + ' reps · ' + v.endurance + ' min' + (v.waist ? ' · ' + v.waist + ' cm' : ''))).join('')) + card('Training consistency', activity(p) + btn('Monthly report', 'monthly')) + '</div>' + card('Strength trend', trend(rows)) + card('Private progress gallery', btn(p.hidePhotos ? 'Show gallery' : 'Hide gallery', 'visibility') + (p.hidePhotos ? '<p>Photo previews hidden on this device.</p>' : photoUI()) + (!p.hidePhotos && imgs.length >= 2 ? '<h3>Before and after</h3><div class="photoFrame"><img alt="Before" src="' + imgs[0].src + '"><img id="after" alt="After" style="clip-path:inset(0 50% 0 0)" src="' + imgs.at(-1).src + '"></div><label>Comparison slider<input id="compare" type="range" value="50"></label>' : ''));
+  return card('Your success measure', line(esc(goalOf(p)), esc(p.success || 'Select a measure in Profile')) + successSummary(p)) + '<div class="split">' + card('Progress records', btn('Record measurements', 'measure', 'primary') + rows.slice().reverse().map(v => line(esc(v.date), v.weight + ' kg · ' + v.strength + ' reps · ' + v.endurance + ' min' + (v.waist ? ' · ' + v.waist + ' cm' : ''))).join('')) + card('Training consistency', activity(p) + btn('Monthly report', 'monthly')) + '</div>' + card('Strength trend', trend(rows)) + card('Private progress gallery', btn(p.hidePhotos ? 'Show gallery' : 'Hide gallery', 'visibility') + (p.hidePhotos ? '<p>Photo previews hidden on this device.</p>' : photoUI()) + (!p.hidePhotos && imgs.length >= 2 ? '<h3>Before and after</h3><div class="photoFrame"><img alt="Before" src="' + imgs[0].src + '"><img id="after" alt="After" style="clip-path:inset(0 50% 0 0)" src="' + imgs.at(-1).src + '"></div><label>Comparison slider<input id="compare" type="range" value="50"></label>' : ''));
 }
 function trend(rows) {
   if (!rows.length) return '<p>Add a progress record to see your strength trend.</p>';
@@ -303,7 +373,7 @@ function achievements(p) {
   return '<div class="grid">' + [['First session', total >= 1], ['Five sessions', total >= 5], ['Weekly rhythm', streak(p) >= 7], ['First check-in', p.entries.length > 0], ['Transformation complete', p.challenges.some(c => c.status === 'Approved')]].map(([name, on]) => card(esc(name), '<span class="chip">' + (on ? 'Earned' : 'In progress') + '</span>')).join('') + '</div>';
 }
 function profile(p) {
-  return card(esc(p.name), report(p) + btn('Edit profile', 'editprofile')) + '<div class="grid">' + Object.keys(labels).filter(k => !['home', 'workout', 'scan', 'progress', 'profile'].includes(k)).map(k => link(k, icon(k) + labels[k])).join('') + '</div>' + btn('Sign out', 'logout');
+  return card(esc(p.name), report(p) + btn('Update fitness profile', 'editprofile')) + device.reports() + device.watch(p) + '<div class="grid">' + Object.keys(labels).filter(k => !['home', 'workout', 'scan', 'progress', 'profile'].includes(k)).map(k => link(k, icon(k) + labels[k])).join('') + '</div>' + btn('Sign out', 'logout');
 }
 function admin() {
   const users = Object.values(db.users).filter(p => p.onboard),
@@ -326,7 +396,7 @@ const pages = {
   payments,
   refund,
   admin,
-  settings: p => card('Training preferences', line('Optional extra set after 3 completed sessions', btn(p.comfortable ? 'Comfortable · enabled' : 'Enable when comfortable', 'comfort')) + line('Daily in-app reminders', btn(p.reminders ? 'Enabled' : 'Disabled', 'remind')) + line('Install Formline', btn('Installation options', 'install')) + line('App updates', btn('Check for update', 'update'))),
+  settings: p => device.watch(p) + personal.schedule(p) + card('Training preferences', line('Optional extra set after 3 completed sessions', btn(p.comfortable ? 'Comfortable · enabled' : 'Enable when comfortable', 'comfort')) + line('Daily in-app reminders', btn(p.reminders ? 'Enabled' : 'Disabled', 'remind')) + line('Install Arise', btn('Installation options', 'install')) + line('App updates', btn('Check for update', 'update'))),
   help: () => card('Help & support', '<details><summary>How does Demo Mode work?</summary><p>All training records and simulations are stored in this browser. The demo coach and scanner run locally. External technique references require internet access.</p></details><details><summary>How do refunds work?</summary><p>Confirm your target before the demo payment, submit your final assessment, then open Demo admin to review it.</p></details>' + form('support', '<label>Send a local support request<textarea name="message" required maxlength="800"></textarea></label>', 'Save support request') + '<h3>Exercise references</h3>' + sources.map(s => '<p><a href="' + s.url + '" rel="noopener" target="_blank">' + esc(s.title) + '</a></p>').join(''))
 };
 function render() {
@@ -339,7 +409,7 @@ function render() {
   let title = guest ? 'Training studio' : newUser ? 'Fitness assessment' : k === 'home' ? 'Training overview' : labels[k];
   const nav = keys => keys.map(x => '<a class="item ' + (x === k ? 'active' : '') + '" href="#' + x + '">' + icon(x) + labels[x] + '</a>').join('');
   let side = p && !newUser ? '<small>Training</small>' + nav(['home', 'workout', 'scan', 'coach', 'challenge', 'progress', 'achievements']) + '<small>Account</small>' + nav(['profile', 'payments', 'refund', 'settings', 'help', 'admin']) : '<small>Personal training</small><a class="item active" href="#home">' + icon('home') + 'Training studio</a>';
-  app.innerHTML = '<aside>' + brand + side + '</aside><main id="main"><div class="top">' + brand + '<span class="crumb">Workspace &nbsp; / &nbsp; ' + title + '</span><div class="row"><span class="chip">Demo Mode</span>' + (p ? link('profile', esc((p.name || 'Profile').split(' ')[0]), 'btn quiet') : btn('Sign in', 'login', 'quiet')) + '</div></div><div class="title"><div><div class="kicker">' + (guest ? 'Formline / fitness' : new Date().toLocaleDateString('en-GB', {
+  app.innerHTML = '<aside>' + brand + side + '</aside><main id="main"><div class="top">' + brand + '<span class="crumb">Workspace &nbsp; / &nbsp; ' + title + '</span><div class="row"><span class="chip">Demo Mode</span>' + (p ? link('profile', esc((p.name || 'Profile').split(' ')[0]), 'btn quiet') : btn('Sign in', 'login', 'quiet')) + '</div></div><div class="title"><div><div class="kicker">' + (guest ? 'Arise / fitness' : new Date().toLocaleDateString('en-GB', {
     weekday: 'long',
     day: 'numeric',
     month: 'long'
@@ -365,6 +435,20 @@ function action(command) {
     s = p?.sessions[day()],
     i = Number(b),
     e = library()[i];
+  if (['samplereport', 'openreport', 'deletereport', 'connectwatch', 'syncwatch', 'unwatch', 'manualwatch', 'move', 'canceldate', 'calendar', 'snooze'].includes(a)) {
+    device.act(a, b);
+    return;
+  }
+  if (a === 'skipscan') {
+    scanIdx = null;
+    render();
+    return;
+  }
+  if (['add', 'guide'].includes(a) && !allowed(p, e)) {
+    notify('Skip this movement · restricted in your profile');
+    return;
+  }
+  if(a==='timing'){show('Edit weekly times',form('times',personal.windows(p),'Save weekly times'));return}
   if (a === 'close') {
     close();
     return;
@@ -415,6 +499,7 @@ function action(command) {
     notify('Recovery day recorded');
   }
   if (a === 'start') {
+    if (!routine(p).length) return notify('Skip this movement. No permitted exercise available.');
     p.sessions[day()] = {
       since: Date.now(),
       ms: 0,
@@ -435,6 +520,7 @@ function action(command) {
   if (a === 'set') {
     if (!s.since) return notify('Resume the session to log a set');
     const movement = routine(p).find(x => x.i === s.list[s.at]) || library()[s.list[s.at]];
+    if (!allowed(p, movement)) return notify('Skip this movement');
     const unitReps = /min/.test(movement.reps) ? 0 : parseInt(movement.reps);
     s.reps = (s.reps || 0) + unitReps;
     if (movement.i === 13) s.pushups = (s.pushups || 0) + unitReps;
@@ -453,13 +539,14 @@ function action(command) {
     s.current = 0;
     persist();
   }
-  if (a === 'replace') show('Replace exercise', form('replace', sel('Exercise', 'exercise', library().map(x => x.name), ''), 'Use exercise'));
+  if (a === 'replace') show('Replace exercise', form('replace', sel('Exercise', 'exercise', safeOptions(p).map(x => x.name), ''), 'Use exercise'));
   if (a === 'finish') {
     if (s.since) s.ms += Date.now() - s.since;
     s.since = 0;
     s.done = true;
     const l = p.logs[day()] ??= {};
-    l.minutes = (l.minutes || 0) + Math.floor(secs(s) / 60);
+    l.manualMinutes = (l.manualMinutes ?? (p.watch?.records?.[day()] ? 0 : l.minutes || 0)) + Math.floor(secs(s) / 60);
+    l.minutes = Math.max(l.manualMinutes, p.watch?.records?.[day()]?.minutes || 0);
     l.sets = (l.sets || 0) + s.sets;
     for (const k of ['pushups', 'squats', 'reps']) l[k] = (l[k] || 0) + (s[k] || 0);
     l.completed = true;
@@ -484,8 +571,8 @@ function action(command) {
     persist();
     notify('Demo final assessment unlocked');
   }
-  if (a === 'certificate') show('Certificate of completion', '<div class="card celebrate"><div class="kicker">Formline transformation</div><h2>' + esc(p.name) + '</h2><p>Completed the ' + esc(p.challenges.at(-1).name) + ' challenge and received approval for a full demo refund.</p></div>');
-  if (a === 'measure') show('Progress check-in', form('measure', field('Record date', 'date', day(), 'date', 'required max="' + day() + '"') + field('Weight (kg)', 'weight', p.weight, 'number', 'min=".1" step=".1" required') + field('Controlled repetitions', 'strength', p.entries.at(-1)?.strength || 0, 'number', 'min="0" required') + field('Comfortable activity (minutes)', 'endurance', p.entries.at(-1)?.endurance || 0, 'number', 'min="0" required') + field('Waist measurement (cm, optional)', 'waist', '', 'number', 'min="1" step=".1"'), 'Save record'));
+  if (a === 'certificate') show('Certificate of completion', '<div class="card celebrate"><div class="kicker">Arise transformation</div><h2>' + esc(p.name) + '</h2><p>Completed the ' + esc(p.challenges.at(-1).name) + ' challenge and received approval for a full demo refund.</p></div>');
+  if (a === 'measure') show('Progress check-in', form('measure', field('Record date', 'date', day(), 'date', 'required max="' + day() + '"') + field('Weight (kg)', 'weight', p.weight, 'number', 'min=".1" step=".1" required') + field('Controlled repetitions', 'strength', p.entries.at(-1)?.strength || 0, 'number', 'min="0" required') + field('Comfortable activity (minutes)', 'endurance', p.entries.at(-1)?.endurance || 0, 'number', 'min="0" required') + field('Lift performed (optional)', 'liftName', p.lifts?.split(',')[0] || '', 'text', 'maxlength="80"') + field('Working resistance (kg, optional)', 'load', '', 'number', 'min="0" step=".1"') + field('Waist measurement (cm, optional)', 'waist', '', 'number', 'min="1" step=".1"'), 'Save record'));
   if (a === 'monthly') {
     const m = day().slice(0, 7),
       r = p.entries.filter(x => x.date.startsWith(m));
@@ -520,7 +607,7 @@ function action(command) {
     if (installPrompt) {
       installPrompt.prompt();
       installPrompt = null;
-    } else show('Install Formline', '<p>Open the site in your mobile or desktop browser. Choose Install app or Add to Home Screen in the browser menu when available. On iPhone, use Safari’s Share menu.</p>');
+    } else show('Install Arise', '<p>Open the site in your mobile or desktop browser. Choose Install app or Add to Home Screen in the browser menu when available. On iPhone, use Safari’s Share menu.</p>');
   }
   if (a === 'update') {
     navigator.serviceWorker?.getRegistration().then(async r => {
@@ -563,6 +650,16 @@ document.addEventListener('click', ev => {
   const b = ev.target.closest('[data-act]');
   if (b) action(b.dataset.act);
 });
+function readTimes(p,v){
+  try{new Intl.DateTimeFormat('en',{timeZone:v.zone}).format()}catch{notify('Enter a valid time zone, such as Asia/Kolkata.');return}
+  const windows={};
+  for(const d of p.days){
+    const from=v[d+'From'],to=v[d+'To'],start=v[d+'Start'];
+    if(!fitsWindow(from,to,start,p.minutes)){notify('Choose a full '+p.minutes+'-minute workout inside your free hours on '+d+'.');return}
+    windows[d]={from,to,start,notifyTime:v[d+'Notify']||'',previousDay:v[d+'When']==='Previous day'};
+  }
+  return {zone:v.zone,workHours:v.workHours,windows};
+}
 document.addEventListener('submit', ev => {
   const f = ev.target;
   if (!f.dataset.form) return;
@@ -571,10 +668,18 @@ document.addEventListener('submit', ev => {
     v = Object.fromEntries(data),
     p = U(),
     id = f.dataset.form;
+  if(id==='times'){const times=readTimes(p,v);if(!times)return;Object.assign(p,times);save();close();render();return}
+  if (device.submit(id, v, data)) return;
   if (id === 'auth') {
     const key = v.method + '|' + v.identifier.trim().toLowerCase();
     if (authMode === 'login' && !db.users[key]) return notify('Profile not found. Create a demo profile first.');
-    if (!db.users[key]) db.users[key] = fresh();
+    if (!db.users[key]) db.users[key] = {
+      ...fresh(),
+      age: '',
+      height: '',
+      weight: '',
+      target: ''
+    };
     db.active = key;
     draft = structuredClone(U());
     tmpPhotos = [...U().photos];
@@ -591,50 +696,54 @@ document.addEventListener('submit', ev => {
       v.gentle = data.has('gentle');
       if (!v.days.length) return notify('Select at least one training day');
     }
-    if (phase < 2) Object.assign(draft, v);
-    if (phase === 3) {
-      try {
-        let bytes = JSON.stringify({
-          ...db,
-          users: {
-            ...db.users,
-            [db.active]: {
-              ...draft,
-              photos: tmpPhotos
-            }
-          }
-        });
-        localStorage.setItem('formline.v1', bytes);
-      } catch {
-        return notify('Insufficient space. Go back and remove a photo.');
+    if (phase === 0 && v.bodyFat && (!v.fatMethod?.trim() || !v.fatDate)) return notify('Include the measurement method and date for body fat.');
+    if (phase === 1 && Number(v.commit) !== v.days.length) return notify('Select the same number of training days as your weekly commitment.');
+    if (phase === 2) {
+      v.blocked = data.getAll('blocked');
+      v.cleared = data.getAll('cleared');
+    }
+    if(phase===3){const times=readTimes(draft,v);if(!times)return;Object.assign(draft,times)}
+    if (phase < 3) Object.assign(draft, v);
+    if (phase === 5) {
+      // Only copy profile fields. Never replay stale history or agreed challenge snapshots.
+      const old = {
+          ...p
+        },
+        existing = p.onboard;
+      const runtimeKeys = ['challenges', 'logs', 'sessions', 'entries', 'chat', 'extras', 'watch', 'alerts', 'exceptions', 'calendarId'];
+      const changes = Object.fromEntries(Object.entries(draft).filter(([key]) => !runtimeKeys.includes(key)));
+      if (JSON.stringify(p.windows) !== JSON.stringify(draft.windows) || p.zone !== draft.zone || p.minutes != draft.minutes || p.lead !== draft.lead) {
+        p.exceptions = {};
+        p.alerts = {};
       }
-      Object.assign(p, draft, {
+      Object.assign(p, changes, {
         weight: Number(draft.weight),
         target: Number(draft.target),
         minutes: Number(draft.minutes),
         onboard: true,
         photos: tmpPhotos
       });
+      try {
+        save();
+      } catch {
+        Object.assign(p, old);
+        return notify('Storage is full. Remove an optional photo and retry.');
+      }
       draft = null;
       tmpPhotos = [];
       phase = 0;
-      save();
-      go('challenge');
+      go(existing ? 'profile' : 'challenge');
       return;
     }
     phase++;
-    if (phase === 3) {
-      show('Demo physique assessment', '<div style="height:95px"><div class="scan"></div></div><p>Preparing your self-reported starting profile…</p>');
-      setTimeout(() => {
-        close();
-        render();
-      }, 650);
-    } else render();
+    render();
     return;
   }
   if (id === 'log') {
     let l = p.logs[day()] ??= {};
     Object.assign(l, Object.fromEntries(Object.entries(v).map(([k, n]) => [k, Number(n)])));
+    l.manualMinutes = Number(v.minutes || 0);
+    l.minutes = Math.max(l.manualMinutes, p.watch?.records?.[day()]?.minutes || 0);
     if (Object.entries(targets(p)).every(([k, t]) => (l[k] || 0) >= t)) {
       l.completed = true;
       notify('Daily goals achieved!');
@@ -642,7 +751,9 @@ document.addEventListener('submit', ev => {
   }
   if (id === 'replace') {
     const s = p.sessions[day()];
-    s.list[s.at] = library().find(e => e.name === v.exercise).i;
+    const replacement = safeOptions(p).find(e => e.name === v.exercise);
+    if (!replacement) return notify('Skip this movement');
+    s.list[s.at] = replacement.i;
     s.current = 0;
   }
   if (id === 'machine') {
@@ -733,6 +844,8 @@ document.addEventListener('submit', ev => {
     let x = {
       date: v.date,
       weight: +v.weight,
+      liftName: v.liftName || '',
+      load: v.load ? Number(v.load) : null,
       strength: +v.strength,
       endurance: +v.endurance,
       waist: v.waist ? +v.waist : null
@@ -771,6 +884,10 @@ async function thumbnail(file) {
 }
 document.addEventListener('change', async ev => {
   let el = ev.target;
+  if (el.id === 'reportUpload') {
+    await device.upload(el);
+    return;
+  }
   if (!el.files?.[0]) return;
   try {
     if (el.hasAttribute('data-machine')) {
@@ -839,3 +956,16 @@ if ('serviceWorker' in navigator) {
   });
 }
 render();
+setInterval(() => device.tick(), 10000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) device.tick();
+});
+
+document.addEventListener('input',event=>{
+  const group=event.target.closest('[data-window]');if(!group)return;
+  const val=s=>group.querySelector('[name$="'+s+'"]').value;
+  const start=val('Start'),duration=Number(group.dataset.duration);
+  const text=!start?'Choose your workout start time.':!fitsWindow(val('From'),val('To'),start,duration)?'Choose free hours that fit the full session.':timeLabel(start)+' – '+timeLabel(hhmm(minutes(start)+duration));
+  const alarm=val('Notify');
+  group.querySelector('output').textContent=text+(alarm?' · Reminder '+timeLabel(alarm)+(val('When')==='Previous day'?' previous day':''):' · Reminder off');
+});
